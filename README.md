@@ -21,11 +21,6 @@ An independent Chrome Manifest V3 extension inspired by ChatGPT Bulk Delete. No 
 
 Runs only at https://chatgpt.com/. Uses the existing ChatGPT session and sends authenticated requests only to same-origin ChatGPT endpoints. Session credentials are held in memory during operations, not saved. No remote scripts, external dependencies or telemetry. The internal web endpoints are undocumented and may change or reject requests. This extension is not affiliated with OpenAI or the original developer.
 
-The delete endpoint and archive request were verified against public documentation in the original developer's repository (captured Nov 22, 2026), not against a live authenticated account. Source references:
-- https://chatgpt-bulk-delete.qcrao.com/en
-- https://github.com/qcrao/bulk-delete-chatGPT/blob/main/chatgptApi.js
-- https://github.com/pionxzh/chatgpt-exporter/blob/master/src/api.ts
-
 ## Testing
 
 JavaScript syntax and manifest JSON validated. `node tests/core.test.cjs` checks conversation ID parsing, selection ranges, CRC and Markdown branch handling and writes a test ZIP to the system temporary directory. The ZIP was independently checked with Python zipfile. `python tests/browser_test.py` (requires Python Playwright and Chromium at `/usr/bin/chromium`) checks selection, filtering, exact archive/delete target IDs and ZIP download in a simulated page with mocked network calls; it substitutes a test origin because external browser navigation is restricted in the test environment. No live conversations were changed. Actual Chrome extension installation, authentication and live API behavior remain unverified.
