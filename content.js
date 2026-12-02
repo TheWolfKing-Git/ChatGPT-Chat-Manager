@@ -2,120 +2,411 @@
   'use strict';
   if (window.__cbmInstalled) return;
   window.__cbmInstalled = true;
-  const C=globalThis.CBMCore, selected=new Set(), records=new Map(), removed=new Set();
-  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-  let host, shadow, el={}, opened=false, busy=false, stop=false, lastPanel=null,lastSide=null, sideOrder=[], scope=null, scanTimer, observer, token=null, lastRequest=0;
-  const $=id=>shadow.getElementById(id);
-  function cookie(name){try{return decodeURIComponent(document.cookie.split('; ').find(s=>s.startsWith(name+'='))?.slice(name.length+1)||'');}catch{return '';}}
-  function workspace(){return cookie('_account');}
-  async function session(){
-    const r=await fetch('/api/auth/session',{credentials:'include',cache:'no-store',signal:AbortSignal.timeout(20000)});
-    if(!r.ok)throw Error('ChatGPT session unavailable ('+r.status+'). Sign in and reload.');
-    const j=await r.json();if(!j.accessToken)throw Error('Sign in to ChatGPT first.');
-    const account=j.account?.id||'', user=j.user?.id||j.user?.email||'';
-    if(!account&&!user)throw Error('Cannot identify the active account safely.');
-    const key=JSON.stringify([account,user,workspace()]);
-    if(scope&&scope!==key)throw Error('Account/workspace changed. Reload this tab before continuing.');
-    scope=key;token={value:j.accessToken,account,workspace:workspace(),at:Date.now()};
+  const C = globalThis.CBMCore, N = globalThis.CBMNetwork, O = globalThis.CBMOperations;
+  const selected = new Set(), records = new Map(), removed = new Set(), uncertain = new Map();
+  const rootsSelector = 'nav, aside, #stage-slideover-sidebar';
+  const linksSelector = 'nav a[href], aside a[href], #stage-slideover-sidebar a[href], [data-testid="history-item"] a[href], a[data-testid^="history-item"]';
+  const rowHeight = 52;
+  let host, shadow, el = {}, client, controller, lastReport;
+  let opened = false, busy = false, lastPanel = null, lastSide = null;
+  let sideOrder = [], view = [], viewIds = [], scanTimer, renderTimer, progressTimer;
+  let sidebarObserver, discoveryObserver, observedRoots = [];
+  let downloadURLs = [], startedAt = 0, cooldownUntil = 0;
+
+  function cookie(name) {
+    try { return decodeURIComponent(document.cookie.split('; ').find(s => s.startsWith(name + '='))?.slice(name.length + 1) || ''); }
+    catch { return ''; }
   }
-  async function api(path,method='GET',body){
-    if(stop)throw Error('Stopped by user.');
-    await sleep(Math.max(0,lastRequest+1100-Date.now()));
-    if(stop)throw Error('Stopped by user.');
-    if(!token||Date.now()-token.at>120000)await session();
-    if(workspace()!==token.workspace)throw Error('Account/workspace changed. Reload this tab.');
-    const headers={Authorization:'Bearer '+token.value};
-    if(token.account)headers['chatgpt-account-id']=token.account;
-    const device=cookie('oai-did');if(device)headers['oai-device-id']=device;
-    if(body)headers['Content-Type']='application/json';
-    lastRequest=Date.now();
-    const r=await fetch('/backend-api'+path,{method,headers,body:body?JSON.stringify(body):undefined,credentials:'include',cache:'no-store',signal:AbortSignal.timeout(25000)});
-    if(!r.ok){const e=Error('ChatGPT returned HTTP '+r.status+(r.status===429?' (rate limited; try again later).':'.'));e.status=r.status;throw e;}
-    if(method==='GET')return r.json();
-    return true;
+  function setStatus(text) { if (el.status) el.status.textContent = text; }
+  function begin() {
+    busy = true;
+    controller = new AbortController();
+    cooldownUntil = 0;
+    client.limiter.configure(el.pace.value);
+    render();
   }
-  function setStatus(s){el.status.textContent=s;}
-  function setBusy(v){busy=v;stop=false;render();}
-  function addRecord(id,title,extra={}){if(!removed.has(id))records.set(id,{...records.get(id),id,title:title||records.get(id)?.title||'Untitled',...extra});}
-  function getSidebarLinks(){return [...document.querySelectorAll('nav a[href], aside a[href], #stage-slideover-sidebar a[href], [data-testid="history-item"] a[href], a[data-testid^="history-item"]')].filter(a=>{try{return new URL(a.href).origin===location.origin&&C.idFromPath(new URL(a.href).pathname)&&!removed.has(C.idFromPath(new URL(a.href).pathname));}catch{return false;}});}
-  function scan(){
-    if(!opened||busy)return;
-    for(const b of document.querySelectorAll('.cbm-sidebar-check'))if(removed.has(b.dataset.cbmId))b.remove();
-    const links=getSidebarLinks();sideOrder=[...new Set(links.map(a=>C.idFromPath(new URL(a.href).pathname)))];let changed=false;
-    for(const a of links){const id=C.idFromPath(new URL(a.href).pathname), title=a.textContent.trim()||a.getAttribute('aria-label')||'Untitled';
-      if(!records.has(id)){addRecord(id,title,{source:'sidebar'});changed=true;}
-      let b=a.querySelector(':scope > .cbm-sidebar-check');if(b&&b.dataset.cbmId!==id){b.remove();b=null;}if(!b){b=document.createElement('input');b.type='checkbox';b.className='cbm-sidebar-check';b.dataset.cbmId=id;b.setAttribute('aria-label','Select '+title);
-        b.addEventListener('pointerdown',e=>e.stopPropagation());
-        b.addEventListener('click',e=>{e.preventDefault();e.stopPropagation();if(busy)return;const next=!selected.has(id);choose(id,e.shiftKey,sideOrder,lastSide,next);lastSide=id;});
-        b.addEventListener('keydown',e=>{if(e.key===' '){e.preventDefault();e.stopPropagation();if(!busy){choose(id,e.shiftKey,sideOrder,lastSide,!selected.has(id));lastSide=id;}}});
-        a.prepend(b);
-      }b.checked=selected.has(id);b.disabled=busy;
+  function end() {
+    clearInterval(progressTimer);
+    clearTimeout(renderTimer);
+    renderTimer = null;
+    client.clearToken();
+    busy = false;
+    controller = null;
+    render();
+    scan();
+  }
+  function addRecord(id, title, extra = {}) {
+    if (removed.has(id)) return;
+    const previous = records.get(id), name = title || previous?.title || 'Untitled';
+    records.set(id, {...previous, id, title: name, searchTitle: name.toLocaleLowerCase(), ...extra});
+  }
+  function sidebarLinks() {
+    const result = [];
+    for (const link of document.querySelectorAll(linksSelector)) {
+      try {
+        const url = new URL(link.href), id = C.idFromPath(url.pathname);
+        if (url.origin === location.origin && id && !removed.has(id)) result.push({link, id});
+      } catch { /* ChatGPT can render incomplete links temporarily. */ }
     }
-    if(changed)render();
+    return result;
   }
-  function syncSide(){for(const b of document.querySelectorAll('.cbm-sidebar-check')){b.checked=selected.has(b.dataset.cbmId);b.disabled=busy;}}
-  function choose(id,shift,order,last,value){for(const x of shift?C.range(order,last,id):[id]){if(!records.has(x))continue;if(value)selected.add(x);else selected.delete(x);}render();setTimeout(syncSide,0);}
-  function visible(){const q=el.search.value.trim().toLocaleLowerCase(), filter=el.filter.value;return [...records.values()].filter(r=>(!q||r.title.toLocaleLowerCase().includes(q))&&(filter==='all'||(filter==='selected'&&selected.has(r.id))||(filter==='archived'&&r.archived===true)||(filter==='active'&&r.archived!==true)));}
-  function render(){if(!el.list)return;
-    const scroll=el.list.scrollTop;
-    const rows=visible(), ids=rows.map(r=>r.id), frag=document.createDocumentFragment();
-    for(const r of rows){const row=document.createElement('label');row.className='chat';const b=document.createElement('input');b.type='checkbox';b.checked=selected.has(r.id);b.disabled=busy;
-      b.addEventListener('click',e=>{choose(r.id,e.shiftKey,ids,lastPanel,b.checked);lastPanel=r.id;});
-      const text=document.createElement('span');text.className='chattext';const title=document.createElement('span');title.textContent=r.title;title.title=r.title;text.append(title);
-      if(r.archived||r.updated){const small=document.createElement('small');small.textContent=[r.archived?'Archived':'',r.updated?new Date(typeof r.updated==='number'&&r.updated<1e12?r.updated*1000:r.updated).toLocaleDateString():''].filter(Boolean).join(' · ');text.append(small);}
-      row.append(b,text);frag.append(row);
+  function scan() {
+    if (!opened || busy) return;
+    for (const box of document.querySelectorAll('.cbm-sidebar-check')) if (removed.has(box.dataset.cbmId)) box.remove();
+    const links = sidebarLinks();
+    sideOrder = [...new Set(links.map(item => item.id))];
+    let changed = false;
+    for (const {link, id} of links) {
+      const title = link.textContent.trim() || link.getAttribute('aria-label') || 'Untitled';
+      if (!records.has(id) || records.get(id).title !== title) {
+        addRecord(id, title, {source: records.get(id)?.source || 'sidebar'});
+        changed = true;
+      }
+      let box = link.querySelector(':scope > .cbm-sidebar-check');
+      if (box && box.dataset.cbmId !== id) { box.remove(); box = null; }
+      if (!box) {
+        box = document.createElement('input');
+        box.type = 'checkbox';
+        box.className = 'cbm-sidebar-check';
+        box.dataset.cbmId = id;
+        box.addEventListener('pointerdown', event => event.stopPropagation());
+        box.addEventListener('click', event => {
+          event.preventDefault(); event.stopPropagation();
+          if (busy) return;
+          choose(id, event.shiftKey, sideOrder, lastSide, !selected.has(id));
+          lastSide = id;
+          // preventDefault restores the browser's pre-click checkbox state.
+          setTimeout(syncSide, 0);
+        });
+        box.addEventListener('keydown', event => {
+          if (event.key !== ' ') return;
+          event.preventDefault(); event.stopPropagation();
+          if (!busy) { choose(id, event.shiftKey, sideOrder, lastSide, !selected.has(id)); lastSide = id; }
+        });
+        link.prepend(box);
+      }
+      if (box.getAttribute('aria-label') !== 'Select ' + title) box.setAttribute('aria-label', 'Select ' + title);
+      box.checked = selected.has(id);
+      box.disabled = busy;
     }
-    if(!rows.length){const p=document.createElement('div');p.className='empty';p.textContent='No matching chats. Open your sidebar or load history.';frag.append(p);}
-    el.list.replaceChildren(frag);el.list.scrollTop=scroll;el.count.textContent=`${selected.size} selected · ${rows.length} shown · ${records.size} found`;
-    for(const id of ['all','none','load','loadArchived','archive','delete','export','close','search','filter'])el[id].disabled=busy||(['archive','delete','export','none'].includes(id)&&!selected.size)||id==='all'&&!rows.length;
-    el.stop.disabled=!busy||stop;syncSide();
+    if (changed) queueRender();
   }
-  function build(){
-    host=document.createElement('div');host.id='cbm-manager-host';host.style.cssText='position:fixed;top:76px;right:16px;z-index:2147483647;width:min(410px,calc(100vw - 32px));';shadow=host.attachShadow({mode:'closed'});
-    shadow.innerHTML=`<style>
-      :host{all:initial;font:13px system-ui,sans-serif;color:#17221e}*{box-sizing:border-box} .panel{border:1px solid #d5dfd9;background:#fff;border-radius:16px;box-shadow:0 12px 48px #0003;overflow:hidden;max-height:calc(100vh - 92px);display:flex;flex-direction:column}header{padding:16px 16px 10px;display:flex;align-items:flex-start;justify-content:space-between}h2{font-size:19px;margin:0 0 4px;letter-spacing:-.4px}small,.muted{color:#607169;font-size:12px}button,input,select{font:inherit}button{border:1px solid #d5dfd9;background:#f7faf8;color:#17221e;padding:8px 10px;border-radius:8px;font-weight:600;cursor:pointer}button:hover:not(:disabled){filter:brightness(.94)}button:disabled{opacity:.42;cursor:default}#close{padding:4px 10px;font-size:17px}.body{padding:0 16px 12px;display:flex;flex-direction:column;min-height:0;gap:8px}.row{display:flex;gap:7px;align-items:center;flex-wrap:wrap}#search{min-width:0;flex:1;padding:9px;border:1px solid #d5dfd9;border-radius:8px;background:transparent;color:inherit}select{border:1px solid #d5dfd9;border-radius:8px;padding:8px;background:#f7faf8;color:inherit}#list{overflow:auto;min-height:70px;max-height:40vh;border:1px solid #d5dfd9;border-radius:9px;overscroll-behavior:contain}.chat{padding:9px 10px;display:flex;gap:10px;align-items:center;border-bottom:1px solid #e8eee9;cursor:pointer}.chat:last-child{border:0}.chat:hover{background:#f1f8f4}.chat input{accent-color:#166b51;flex:0 0 auto;width:15px;height:15px;margin:0}.chattext{min-width:0;display:flex;flex-direction:column;gap:3px}.chattext>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}.empty{padding:20px;color:#607169}#count{font-weight:600;font-variant-numeric:tabular-nums}footer{padding:12px 16px 14px;border-top:1px solid #d5dfd9;background:#f7faf8}.actions{display:grid;grid-template-columns:repeat(3,1fr);gap:7px}#archive{background:#166b51;color:white;border-color:#166b51}#delete{background:#b12c36;color:white;border-color:#b12c36}#status{white-space:pre-wrap;overflow-wrap:anywhere;max-height:100px;overflow:auto;line-height:1.45;margin:9px 0 0}#stop{margin-top:8px}#stop:disabled{display:none}@media(prefers-color-scheme:dark){:host{color:#e9efeb}.panel{background:#202623;border-color:#48534d}small,.muted,.empty{color:#b0c1b6}button,select,footer{background:#2b3630;color:#e9efeb;border-color:#48534d}#search,#list{border-color:#48534d}.chat{border-color:#354139}.chat:hover{background:#303c34}}
-    </style><section class="panel" aria-label="Chat Bulk Manager"><header><div><h2>Chat Bulk Manager</h2><small>Local only · no limits · no ads</small></div><button id="close" title="Close manager" aria-label="Close manager">×</button></header><div class="body"><div class="row"><button id="load">Load active history</button><button id="loadArchived">Load archived</button></div><div class="row"><input type="search" id="search" placeholder="Search chat titles" aria-label="Search chat titles"><select id="filter" aria-label="Filter chats"><option value="all">All loaded</option><option value="active">Active</option><option value="archived">Archived</option><option value="selected">Selected</option></select></div><div class="row"><button id="all">Select shown</button><button id="none">Clear</button><span id="count"></span></div><div id="list"></div><small>Shift-click a range. Hidden selections remain selected.</small></div><footer><div class="actions"><button id="export">Export ZIP</button><button id="archive">Archive</button><button id="delete">Delete</button></div><div id="status" role="status" aria-live="polite">Select chats in the list or sidebar.</div><button id="stop">Stop after current request</button></footer></section>`;
-    for(const id of ['close','load','loadArchived','search','filter','all','none','count','list','export','archive','delete','status','stop'])el[id]=$(id);
-    el.close.onclick=close;el.search.oninput=()=>{lastPanel=null;render();};el.filter.onchange=()=>{lastPanel=null;render();};
-    el.all.onclick=()=>{visible().forEach(r=>selected.add(r.id));render();};el.none.onclick=()=>{selected.clear();lastPanel=lastSide=null;render();};
-    el.load.onclick=()=>load(false);el.loadArchived.onclick=()=>load(true);el.archive.onclick=()=>run('archive');el.delete.onclick=()=>run('delete');el.export.onclick=()=>run('export');el.stop.onclick=()=>{stop=true;el.stop.disabled=true;setStatus('Stopping after current request…');};
-    document.body.append(host);render();
-  }
-  async function load(archived){
-    if(busy)return;setBusy(true);let offset=0, added=0;const pages=new Set();
-    try{await session();while(!stop){setStatus(`Loading ${archived?'archived':'active'} history… ${offset} scanned`);
-      const j=await api('/conversations?offset='+offset+'&limit=100&order=updated&is_archived='+archived);
-      if(!Array.isArray(j.items))throw Error('Unexpected history response.');if(!j.items.length)break;const signature=j.items.map(x=>x.id).join(',');if(pages.has(signature))throw Error('History endpoint returned a repeated page.');pages.add(signature);
-      let newCount=0;for(const item of j.items){if(!C.uuid.test(item.id||''))continue;const id=item.id.toLowerCase();if(!records.has(id))added++;addRecord(id,item.title,{archived:item.is_archived??archived,updated:item.update_time,source:'history'});newCount++;}
-      offset+=j.items.length;render();if(j.items.length<100&&(j.total==null||offset>=j.total)||j.total!=null&&offset>=j.total)break;if(!newCount)throw Error('No valid conversation IDs in history response.');
-    }setStatus(`${stop?'Stopped.':'History loaded.'} ${added} new chats; ${offset} scanned. Project chats may need to be opened in the sidebar.`);
-    }catch(e){setStatus((stop?'Stopped. ':`History load stopped: ${e.message} `)+`${added} new chats retained.`);}finally{token=null;setBusy(false);scan();}
-  }
-  async function detail(r){const j=await api('/conversation/'+r.id);if(!j||typeof j!=='object')throw Error('Invalid conversation response.');if(j.conversation_id&&j.conversation_id!==r.id)throw Error('Conversation identity mismatch.');if(j.has_previous_page===true||j.has_more===true)throw Error('Conversation response is paginated; use official data export for a complete copy.');return j;}
-  function download(files,failures){if(failures.length)files.push({name:'EXPORT-WARNINGS.txt',data:failures.join('\n')});files.push({name:'README.txt',data:'Markdown contains the active conversation branch; JSON preserves returned metadata and branches. Binary attachments and generated images are not downloaded. Verify the backup before deleting.\n'});const url=URL.createObjectURL(C.zip(files));const a=document.createElement('a');a.href=url;a.download='chat-backup-'+new Date().toISOString().replace(/[:.]/g,'-')+'.zip';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);}
-  async function run(op){
-    if(busy||!selected.size)return;
-    const targets=[...selected].map(id=>records.get(id)).filter(Boolean);if(!targets.length)return;
-    const preview=targets.slice(0,12).map(r=>'• '+r.title.replace(/[\r\n]/g,' ')).join('\n')+(targets.length>12?'\n…and '+(targets.length-12)+' more':'');
-    if(op==='delete'){
-      if(!confirm(`Permanently delete ${targets.length} selected chat(s), including their uploaded/generated artifacts? This cannot be undone. Hidden selected chats are included.\n\n${preview}\n\nExport first if you need a backup.`))return;
-      if(prompt(`Type DELETE ${targets.length} to confirm permanent deletion.`)!==`DELETE ${targets.length}`){setStatus('Deletion cancelled.');return;}
-    }else if(op==='archive'&&!confirm(`Archive ${targets.length} selected chat(s)? Hidden selected chats are included.\n\n${preview}`))return;
-    else if(op==='export'&&!confirm(`Export ${targets.length} selected chat(s) to a local ZIP? Markdown and JSON only; binary attachments are not included.`))return;
-    setBusy(true);let ok=0, errors=[], files=[], attempted=0;
-    try{await session();for(const r of targets){if(stop)break;attempted++;setStatus(`${op==='export'?'Exporting':op==='archive'?'Archiving':'Deleting'} ${attempted}/${targets.length}\n${r.title}`);
-      try{if(op==='export'){const data=await detail(r), base=C.filename(r.title,r.id);const md=C.markdown(data,r.title);files.push({name:base+'.md',data:md},{name:base+'.json',data:JSON.stringify(data,null,2)});}
-        else if(op==='archive'){await api('/conversation/'+r.id,'PATCH',{is_archived:true});r.archived=true;selected.delete(r.id);}
-        else{await api('/conversation/id/'+r.id+'?delete_generated_artifacts=true&delete_uploaded_artifacts=true','DELETE');removed.add(r.id);records.delete(r.id);selected.delete(r.id);}
-        ok++;
-      }catch(e){errors.push(`${r.title} (${r.id}): ${e.message}`);if(stop||[401,403,429].includes(e.status)||!e.status||e.status>=500)break;}
-      render();
+  function syncSide() {
+    for (const box of document.querySelectorAll('.cbm-sidebar-check')) {
+      box.checked = selected.has(box.dataset.cbmId); box.disabled = busy;
     }
-    if(op==='export'&&files.length)download(files,errors);
-    setStatus(`${stop?'Stopped.':'Run ended.'} ${ok}/${targets.length} ${op==='export'?'prepared for download':op==='archive'?'archived':'deleted'}. ${errors.length} error(s), ${targets.length-attempted} not attempted.`+(errors.length?'\n'+errors.slice(0,4).join('\n'):'')+(op!=='export'&&ok?'\nRefresh ChatGPT to update its sidebar.':''));
-    }catch(e){setStatus(`Stopped: ${e.message}. ${ok} completed; verify any uncertain operation in ChatGPT before retrying.`);}finally{token=null;setBusy(false);scan();}
   }
-  function close(){if(busy)return;opened=false;observer?.disconnect();clearTimeout(scanTimer);document.querySelectorAll('.cbm-sidebar-check').forEach(b=>b.remove());host?.remove();host=null;shadow=null;el={};selected.clear();records.clear();removed.clear();scope=null;token=null;lastPanel=lastSide=null;}
-  async function open(){opened=true;build();setBusy(true);setStatus('Checking your ChatGPT session…');try{await session();setStatus('Select chats in the list or sidebar.');}catch(e){setStatus('Session check failed: '+e.message+' Reload ChatGPT before using this extension.');host.remove();opened=false;window.alert('Chat Bulk Manager: '+e.message);return;}finally{token=null;setBusy(false);}scan();observer=new MutationObserver(()=>{clearTimeout(scanTimer);scanTimer=setTimeout(scan,150);});observer.observe(document.body,{childList:true,subtree:true});}
-  chrome.runtime.onMessage.addListener((message,_sender,reply)=>{if(message?.type!=='CBM_TOGGLE')return;if(opened)close();else open();reply({ok:true});});
+  function scheduleScan() {
+    if (scanTimer || busy) return;
+    scanTimer = setTimeout(() => { scanTimer = null; scan(); }, 150);
+  }
+  function watchSidebar() {
+    sidebarObserver = new MutationObserver(mutations => {
+      if (mutations.some(m => {
+        if (m.target.nodeType === 1 && m.target.matches('.cbm-sidebar-check')) return false;
+        return m.type !== 'childList' || ![...m.addedNodes, ...m.removedNodes].every(node => node.nodeType === 1 && node.matches('.cbm-sidebar-check'));
+      })) scheduleScan();
+    });
+    const attach = () => {
+      const roots = [...document.querySelectorAll(rootsSelector)];
+      if (roots.length === observedRoots.length && roots.every((root, index) => root === observedRoots[index])) return;
+      observedRoots = roots;
+      sidebarObserver.disconnect();
+      for (const root of roots) sidebarObserver.observe(root, {childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href', 'aria-label']});
+      scheduleScan();
+    };
+    attach();
+    discoveryObserver = new MutationObserver(mutations => {
+      const replaced = observedRoots.some(root => !root.isConnected);
+      const added = mutations.some(m => [...m.addedNodes].some(node => node.nodeType === 1 && (node.matches(rootsSelector) || node.querySelector(rootsSelector))));
+      if (replaced || added) attach();
+    });
+    discoveryObserver.observe(document.body, {childList: true, subtree: true});
+  }
+  function choose(id, shift, order, previous, value) {
+    for (const target of shift ? C.range(order, previous, id) : [id]) {
+      if (!records.has(target)) continue;
+      if (value) selected.add(target); else selected.delete(target);
+    }
+    render();
+  }
+  function timestamp(value) {
+    if (!value) return 0;
+    return typeof value === 'number' ? (value < 1e12 ? value * 1000 : value) : Date.parse(value) || 0;
+  }
+  function visible() {
+    const query = el.search.value.trim().toLocaleLowerCase(), filter = el.filter.value;
+    const before = el.before.value ? Date.parse(el.before.value + 'T00:00:00') : 0;
+    const rows = [...records.values()].filter(row => (!query || row.searchTitle.includes(query)) &&
+      (!before || timestamp(row.updated) && timestamp(row.updated) < before) &&
+      (filter === 'all' || filter === 'selected' && selected.has(row.id) ||
+        filter === 'archived' && row.archived === true || filter === 'active' && row.archived === false ||
+        filter === 'unknown' && row.archived === undefined || filter === 'uncertain' && uncertain.has(row.id)));
+    if (el.sort.value === 'title') rows.sort((a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
+    else {
+      const direction = el.sort.value === 'oldest' ? 1 : -1;
+      rows.sort((a, b) => direction * (timestamp(a.updated) - timestamp(b.updated)) || a.id.localeCompare(b.id));
+    }
+    return rows;
+  }
+  function queueRender() {
+    if (!renderTimer) renderTimer = setTimeout(() => { renderTimer = null; render(); }, 150);
+  }
+  function renderWindow() {
+    if (!el.rows) return;
+    const focusedId = shadow.activeElement?.dataset.id;
+    const start = Math.max(0, Math.floor(el.list.scrollTop / rowHeight) - 4);
+    const end = Math.min(view.length, start + Math.ceil(el.list.clientHeight / rowHeight) + 10);
+    el.space.style.height = Math.max(70, view.length * rowHeight) + 'px';
+    el.rows.style.top = start * rowHeight + 'px';
+    const fragment = document.createDocumentFragment();
+    for (const record of view.slice(start, end)) {
+      const row = document.createElement('label'); row.className = 'chat';
+      const box = document.createElement('input'); box.type = 'checkbox'; box.dataset.id = record.id;
+      box.setAttribute('aria-label', 'Select ' + record.title);
+      box.checked = selected.has(record.id); box.disabled = busy;
+      const text = document.createElement('span'); text.className = 'chattext';
+      const title = document.createElement('span'); title.textContent = title.title = record.title;
+      const metadata = document.createElement('small');
+      metadata.textContent = [uncertain.has(record.id) ? 'Outcome uncertain' : record.archived === true ? 'Archived' : record.archived === false ? 'Active' : 'Status unknown',
+        record.updated ? new Date(timestamp(record.updated)).toLocaleDateString() : ''].filter(Boolean).join(' · ');
+      text.append(title, metadata); row.append(box, text); fragment.append(row);
+    }
+    if (!view.length) {
+      const empty = document.createElement('div'); empty.className = 'empty';
+      empty.textContent = 'No matching chats. Open your sidebar or load history.'; fragment.append(empty);
+    }
+    el.rows.replaceChildren(fragment);
+    if (focusedId) el.rows.querySelector(`input[data-id="${focusedId}"]`)?.focus({preventScroll: true});
+  }
+  function render() {
+    if (!el.list) return;
+    view = visible(); viewIds = view.map(row => row.id);
+    const visibleSet = new Set(viewIds), hidden = [...selected].filter(id => !visibleSet.has(id)).length;
+    el.count.textContent = `${selected.size} selected (${hidden} hidden) · ${view.length} shown · ${records.size} found`;
+    el.list.scrollTop = Math.min(el.list.scrollTop, Math.max(0, view.length * rowHeight - el.list.clientHeight));
+    renderWindow();
+    for (const id of ['all', 'none', 'load', 'loadArchived', 'archive', 'delete', 'export', 'close', 'search', 'filter', 'workers', 'pace', 'sort', 'before', 'verify']) {
+      el[id].disabled = busy || ['archive', 'delete', 'export', 'none'].includes(id) && !selected.size || id === 'all' && !view.length || id === 'verify' && !uncertain.size;
+    }
+    el.stop.disabled = !busy || controller?.signal.aborted;
+    el.report.disabled = busy || !lastReport;
+    el.resume.disabled = busy || !lastReport || !lastReport.results.some(row => row.status !== 'completed' && records.has(row.id));
+    syncSide();
+  }
+  function releaseDownloads() {
+    downloadURLs.forEach(url => URL.revokeObjectURL(url)); downloadURLs = [];
+    if (el.downloads) el.downloads.replaceChildren();
+  }
+  function downloadLink(blob, name, label) {
+    const url = URL.createObjectURL(blob); downloadURLs.push(url);
+    const link = document.createElement('a'); link.href = url; link.download = name; link.textContent = label || name;
+    el.downloads.append(link); return link;
+  }
+  function reportErrors(report) {
+    el.errors.textContent = report.results.filter(row => row.status === 'failed' || row.status === 'uncertain')
+      .map(row => `${row.status}: ${row.title} (${row.id})\n${row.error || ''}`).join('\n\n');
+    el.errorDetails.hidden = !el.errors.textContent;
+  }
+  function progress(report) {
+    const count = O.counts(report), elapsed = Math.max(0.001, (Date.now() - startedAt) / 1000);
+    const finished = count.completed + count.failed + count.uncertain, remaining = report.results.length - finished, rate = finished / elapsed;
+    const estimate = rate ? Math.ceil(remaining / rate) + 's remaining' : 'estimating…';
+    const cooling = cooldownUntil > Date.now() ? `\nRate limited: waiting ${Math.ceil((cooldownUntil - Date.now()) / 1000)}s; pacing slowed.` : '';
+    const verb = report.operation === 'export' ? 'prepared for download' : report.operation === 'archive' ? 'archived' : 'deleted';
+    setStatus(`${controller?.signal.aborted ? 'Stopping; waiting for sent requests. ' : ''}${count.completed}/${report.results.length} ${verb}. ${count.running} in progress.\n${Math.floor(elapsed)}s elapsed · ${rate.toFixed(1)}/s · ${estimate}${cooling}`);
+  }
+  function confirmRun(operation, targets) {
+    const preview = targets.slice(0, 12).map(row => '• ' + row.title.replace(/[\r\n]/g, ' ')).join('\n') + (targets.length > 12 ? '\n…and ' + (targets.length - 12) + ' more' : '');
+    const uncertainCount = targets.filter(row => uncertain.has(row.id)).length;
+    const warning = uncertainCount ? `\n\n${uncertainCount} selected chat(s) have an uncertain previous outcome. Verify them in ChatGPT before retrying.` : '';
+    if (operation === 'delete') {
+      if (!confirm(`Permanently delete ${targets.length} selected chat(s), including their uploaded/generated artifacts? This cannot be undone. Hidden selected chats are included.\n\n${preview}${warning}\n\nExport first if you need a backup.`)) return false;
+      if (prompt(`Type DELETE ${targets.length} to confirm permanent deletion.`) !== `DELETE ${targets.length}`) { setStatus('Deletion cancelled.'); return false; }
+      return true;
+    }
+    return confirm(operation === 'archive' ? `Archive ${targets.length} selected chat(s)? Hidden selected chats are included.\n\n${preview}${warning}` :
+      `Export ${targets.length} selected chat(s)? Markdown and JSON only; binary attachments are not included. Large exports produce multiple ZIP parts. Previous export links will be replaced.`);
+  }
+  async function detail(record, signal, onDispatch) {
+    const data = await client.request('/conversation/' + record.id, {signal, onDispatch});
+    if (!data || typeof data !== 'object') throw Error('Invalid conversation response.');
+    if (data.conversation_id && data.conversation_id.toLowerCase() !== record.id) throw Error('Conversation identity mismatch.');
+    if (data.has_previous_page === true || data.has_more === true) throw Error('Conversation response is paginated; use official data export for a complete copy.');
+    return data;
+  }
+  async function run(operation, targetIds = [...selected]) {
+    if (busy) return;
+    const targets = targetIds.map(id => records.get(id)).filter(Boolean);
+    if (!targets.length || !confirmRun(operation, targets)) return;
+    begin();
+    const exporter = operation === 'export' ? new globalThis.CBMExporter.ExportBatches() : null;
+    if (exporter) releaseDownloads();
+    startedAt = Date.now();
+    const report = O.createReport(operation, targets, client.scope);
+    lastReport = report;
+    progress(report); progressTimer = setInterval(() => progress(report), 500);
+    try {
+      await N.abortable(client.session(true), controller.signal);
+      report.scope = client.scope;
+      await O.execute({report, concurrency: Number(el.workers.value), controller,
+        onUpdate: row => { if (row.status === 'uncertain') uncertain.set(row.id, {operation, row}); queueRender(); },
+        task: async (row, onDispatch, signal) => {
+          if (operation === 'export') exporter.add(row, await detail(row, signal, onDispatch));
+          else {
+            const archive = operation === 'archive';
+            await client.request(archive ? '/conversation/' + row.id : '/conversation/id/' + row.id + '?delete_generated_artifacts=true&delete_uploaded_artifacts=true', {
+              method: archive ? 'PATCH' : 'DELETE', body: archive ? {is_archived: true} : undefined, signal, onDispatch
+            });
+            uncertain.delete(row.id); selected.delete(row.id);
+            if (archive) records.get(row.id).archived = true;
+            else { removed.add(row.id); records.delete(row.id); }
+          }
+        }
+      });
+      clearInterval(progressTimer);
+      if (exporter) {
+        const archives = exporter.finish(report), stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const links = archives.map((blob, index) => downloadLink(blob, `chat-backup-${stamp}-part-${index + 1}.zip`, `Save ZIP part ${index + 1}/${archives.length}`));
+        if (links.length === 1) links[0].click();
+      }
+      const count = O.counts(report), verb = operation === 'export' ? 'prepared for download' : operation === 'archive' ? 'archived' : 'deleted';
+      setStatus(`${report.stopped ? 'Stopped.' : 'Run ended.'} ${count.completed}/${targets.length} ${verb}. ${count.failed} failed, ${count.uncertain} uncertain, ${count['not-attempted']} not attempted.` +
+        (exporter ? '\nSave every ZIP part below and check EXPORT-MANIFEST.json before deleting.' : count.completed ? '\nRefresh ChatGPT to update its sidebar.' : '') +
+        (count.uncertain ? '\nVerify uncertain outcomes before retrying.' : ''));
+      reportErrors(report);
+    } catch (error) {
+      report.endedAt ||= new Date().toISOString();
+      report.stopped = controller.signal.aborted;
+      report.error = error.message;
+      setStatus(error.name === 'AbortError' ? 'Stopped before dispatching more requests.' : 'Run stopped: ' + error.message);
+      reportErrors(report);
+    } finally { end(); }
+  }
+  async function resume() {
+    if (!lastReport || busy) return;
+    // Recheck the bound account and repeat normal confirmation in run().
+    await run(lastReport.operation, lastReport.results.filter(row => row.status !== 'completed').map(row => row.id));
+  }
+  async function verify() {
+    if (busy || !uncertain.size) return;
+    begin();
+    const notes = [];
+    try {
+      await N.abortable(client.session(true), controller.signal);
+      await N.pool([...uncertain.keys()], Number(el.workers.value), async id => {
+        try {
+          const data = await detail({id}, controller.signal);
+          if (data.is_archived === true && uncertain.get(id)?.operation === 'archive') {
+            const result = uncertain.get(id).row;
+            const record = records.get(id); if (record) record.archived = true;
+            selected.delete(id); uncertain.delete(id);
+            result.status = 'completed'; result.verification = 'Archive confirmed by read request.'; delete result.error;
+            notes.push(`${id}: archived, confirmed.`);
+          } else notes.push(`${id}: conversation still accessible${data.is_archived === false ? ', active' : ''}. Review before retrying.`);
+        } catch (error) {
+          if (error.name === 'AbortError') return;
+          notes.push(`${id}: ${error.status === 404 ? 'not accessible (404); verify deletion in ChatGPT.' : error.message}`);
+          if (!error.status || [401, 403, 429].includes(error.status)) controller.abort();
+        }
+      }, controller.signal);
+      setStatus(notes.join('\n') || 'Verification stopped.');
+      if (lastReport) reportErrors(lastReport);
+    } catch (error) { setStatus('Verification stopped: ' + error.message); }
+    finally { end(); }
+  }
+  async function load(archived) {
+    if (busy) return;
+    begin();
+    let offset = 0, added = 0;
+    const pages = new Set();
+    try {
+      await N.abortable(client.session(true), controller.signal);
+      while (!controller.signal.aborted) {
+        setStatus(`Loading ${archived ? 'archived' : 'active'} history… ${offset} scanned`);
+        const data = await client.request(`/conversations?offset=${offset}&limit=100&order=updated&is_archived=${archived}`, {signal: controller.signal});
+        if (!Array.isArray(data.items)) throw Error('Unexpected history response.');
+        if (!data.items.length) break;
+        const signature = data.items.map(item => item.id).join(',');
+        if (pages.has(signature)) throw Error('History endpoint returned a repeated page.');
+        pages.add(signature);
+        let valid = 0;
+        for (const item of data.items) {
+          if (!C.uuid.test(item.id || '')) continue;
+          const id = item.id.toLowerCase();
+          if (!records.has(id) && !removed.has(id)) added++;
+          addRecord(id, item.title, {archived: item.is_archived ?? archived, updated: item.update_time, source: 'history'}); valid++;
+        }
+        offset += data.items.length; queueRender();
+        if (data.total != null && offset >= data.total || data.items.length < 100 && data.total == null) break;
+        if (!valid) throw Error('No valid conversation IDs in history response.');
+      }
+      setStatus(`${controller.signal.aborted ? 'Stopped.' : 'History loaded.'} ${added} new chats; ${offset} scanned. Project chats may need to be opened in the sidebar.`);
+    } catch (error) { setStatus(`${error.name === 'AbortError' ? 'Stopped.' : 'History load stopped: ' + error.message} ${added} new chats retained.`); }
+    finally { end(); }
+  }
+  function build() {
+    host = document.createElement('div'); host.id = 'cbm-manager-host';
+    host.style.cssText = 'position:fixed;top:76px;right:16px;z-index:2147483647;width:min(450px,calc(100vw - 32px));';
+    shadow = host.attachShadow({mode: 'closed'});
+    shadow.innerHTML = `<section class="panel" aria-label="Chat Bulk Manager">
+      <header><div><h2>Chat Bulk Manager</h2><small>Local only · no ads</small></div><button id="close" title="Close manager" aria-label="Close manager">×</button></header>
+      <div class="body">
+        <div class="row"><button id="load">Load active history</button><button id="loadArchived">Load archived</button></div>
+        <div class="row"><input type="search" id="search" placeholder="Search chat titles" aria-label="Search chat titles"><select id="filter" aria-label="Filter chats"><option value="all">All loaded</option><option value="active">Active</option><option value="archived">Archived</option><option value="unknown">Status unknown</option><option value="selected">Selected</option><option value="uncertain">Uncertain outcomes</option></select></div>
+        <div class="row"><select id="sort" aria-label="Sort chats"><option value="newest">Newest first</option><option value="oldest">Oldest first</option><option value="title">Title A–Z</option></select><label class="date">Updated before <input id="before" type="date" aria-label="Updated before date"></label></div>
+        <details><summary>Speed settings</summary><div class="row settings"><label>Parallel requests <select id="workers"><option>1</option><option>2</option><option selected>4</option><option>6</option><option>8</option></select></label><label>Request spacing <select id="pace"><option value="1100">1100 ms</option><option value="500">500 ms</option><option value="250" selected>250 ms</option><option value="100">100 ms</option></select></label></div><small>All workers share this spacing. Rate limits slow the run automatically.</small></details>
+        <div class="row"><button id="all">Select shown</button><button id="none">Clear</button></div><span id="count"></span>
+        <div id="list"><div id="space"><div id="rows"></div></div></div>
+        <small>Shift-click a range. Hidden selections are included in actions. Dates require loaded history.</small>
+      </div>
+      <footer><div class="actions"><button id="export">Export ZIP</button><button id="archive">Archive</button><button id="delete">Delete</button></div>
+        <div id="status" role="status" aria-live="polite">Select chats in the list or sidebar.</div><button id="stop">Stop queued requests</button>
+        <div class="row recovery"><button id="resume">Resume remaining</button><button id="verify">Verify uncertain</button><button id="report">Save run report</button></div>
+        <details id="errorDetails" hidden><summary>All errors</summary><pre id="errors"></pre></details><div id="downloads"></div>
+      </footer></section>`;
+    const style = document.createElement('link'); style.rel = 'stylesheet'; style.href = chrome.runtime.getURL('manager.css'); shadow.prepend(style);
+    for (const id of ['close', 'load', 'loadArchived', 'search', 'filter', 'sort', 'before', 'workers', 'pace', 'all', 'none', 'count', 'list', 'space', 'rows', 'export', 'archive', 'delete', 'status', 'stop', 'resume', 'verify', 'report', 'downloads', 'errors', 'errorDetails']) el[id] = shadow.getElementById(id);
+    el.close.onclick = close;
+    for (const id of ['search', 'filter', 'sort', 'before']) el[id].addEventListener(id === 'search' ? 'input' : 'change', () => { lastPanel = null; el.list.scrollTop = 0; render(); });
+    el.all.onclick = () => { view.forEach(row => selected.add(row.id)); render(); };
+    el.none.onclick = () => { selected.clear(); lastPanel = lastSide = null; render(); };
+    el.list.addEventListener('scroll', renderWindow, {passive: true});
+    el.rows.addEventListener('click', event => {
+      const box = event.target.closest('input[data-id]');
+      if (!box || busy) return;
+      const id = box.dataset.id;
+      choose(id, event.shiftKey, viewIds, lastPanel, box.checked); lastPanel = id;
+    });
+    el.load.onclick = () => load(false); el.loadArchived.onclick = () => load(true);
+    for (const operation of ['archive', 'delete', 'export']) el[operation].onclick = () => run(operation);
+    el.stop.onclick = () => { controller?.abort(); el.stop.disabled = true; setStatus('Stopping queued requests; waiting for requests already sent.'); };
+    el.resume.onclick = resume; el.verify.onclick = verify;
+    el.report.onclick = () => { if (lastReport) downloadLink(new Blob([JSON.stringify(lastReport, null, 2)], {type: 'application/json'}), 'chat-bulk-run-report.json', 'Save run report again').click(); };
+    document.body.append(host); style.onload = renderWindow; render();
+  }
+  function close() {
+    if (busy) return;
+    opened = false; sidebarObserver?.disconnect(); discoveryObserver?.disconnect(); observedRoots = [];
+    clearTimeout(scanTimer); clearTimeout(renderTimer); clearInterval(progressTimer); scanTimer = renderTimer = null;
+    document.querySelectorAll('.cbm-sidebar-check').forEach(box => box.remove());
+    releaseDownloads(); host?.remove(); host = shadow = null; el = {};
+    selected.clear(); records.clear(); removed.clear(); uncertain.clear();
+    client?.dispose(); client = controller = lastReport = null; lastPanel = lastSide = null;
+  }
+  async function open() {
+    opened = true;
+    client = new N.Client({cookie, onCooldown: ms => { cooldownUntil = Math.max(cooldownUntil, Date.now() + ms); }});
+    build(); begin(); setStatus('Checking your ChatGPT session…');
+    try {
+      await N.abortable(client.session(true), controller.signal);
+      setStatus('Select chats in the list or sidebar. Keep this tab open during a run.');
+    } catch (error) { setStatus('Session check stopped: ' + error.message); }
+    finally { end(); }
+    watchSidebar();
+  }
+  chrome.runtime.onMessage.addListener((message, _sender, reply) => {
+    if (message?.type !== 'CBM_TOGGLE') return;
+    if (opened) close(); else open(); reply({ok: true});
+  });
 })();

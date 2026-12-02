@@ -29,11 +29,15 @@
     if(files.length>65535)throw Error('Too many files for one ZIP. Export smaller batches.');
     const enc=new TextEncoder(), chunks=[], central=[];let offset=0, size=0;
     const header=(n)=>{const a=new Uint8Array(n),v=new DataView(a.buffer);return {a,w:(o,x)=>v.setUint16(o,x,true),d:(o,x)=>v.setUint32(o,x,true)};};
-    for(const f of files){const name=enc.encode(f.name), bytes=typeof f.data==='string'?enc.encode(f.data):f.data;const crc=crc32(bytes);
-      if(offset+bytes.length+name.length+30>=0xffffffff)throw Error('ZIP too large. Export smaller batches.');
-      const h=header(30);h.d(0,0x04034b50);h.w(4,20);h.w(6,0x800);h.w(12,33);h.d(14,crc);h.d(18,bytes.length);h.d(22,bytes.length);h.w(26,name.length);
-      const c=header(46);c.d(0,0x02014b50);c.w(4,20);c.w(6,20);c.w(8,0x800);c.w(14,33);c.d(16,crc);c.d(20,bytes.length);c.d(24,bytes.length);c.w(28,name.length);c.d(42,offset);
-      chunks.push(h.a,name,bytes);central.push(c.a,name);offset+=30+name.length+bytes.length;size+=46+name.length;
+    for(const f of files){const name=enc.encode(f.name), bytes=typeof f.data==='string'?enc.encode(f.data):f.data;
+      const length=bytes instanceof Blob?bytes.size:bytes.length;
+      const crc=bytes instanceof Blob?f.crc:crc32(bytes);
+      if(!Number.isInteger(crc))throw Error('Blob ZIP entries require a precomputed CRC.');
+      if(name.length>65535)throw Error('ZIP filename too long.');
+      if(offset+length+name.length+30>=0xffffffff)throw Error('ZIP too large. Export smaller batches.');
+      const h=header(30);h.d(0,0x04034b50);h.w(4,20);h.w(6,0x800);h.w(12,33);h.d(14,crc);h.d(18,length);h.d(22,length);h.w(26,name.length);
+      const c=header(46);c.d(0,0x02014b50);c.w(4,20);c.w(6,20);c.w(8,0x800);c.w(14,33);c.d(16,crc);c.d(20,length);c.d(24,length);c.w(28,name.length);c.d(42,offset);
+      chunks.push(h.a,name,bytes);central.push(c.a,name);offset+=30+name.length+length;size+=46+name.length;
     }
     if(offset+size+22>=0xffffffff)throw Error('ZIP too large.');
     const end=header(22);end.d(0,0x06054b50);end.w(8,files.length);end.w(10,files.length);end.d(12,size);end.d(16,offset);
